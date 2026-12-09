@@ -497,6 +497,10 @@ public class ProcurementProcessingService {
                 continue;
             }
 
+            if (markSent && holdCdtrfForReview(p)) {
+                continue;
+            }
+
             log.info("Публикация ЦДТРФ лота {}...", p.getNumber());
             boolean sent = bot.sendProcurementMessage(chatId, p);
             if (sent) {
@@ -520,6 +524,90 @@ public class ProcurementProcessingService {
         log.info("ЦДТРФ parsing completed. Total: {}, new: {}, published: {}",
                 procurements.size(), newProcurements.size(), published);
         return published;
+    }
+
+    private synchronized boolean holdCdtrfForReview(Procurement lot) {
+        try {
+            if (databaseManager.hasCdtrfReview(lot.getNumber())) {
+                return true;
+            }
+            if (lot.getTitle() == null || !lot.getTitle().toLowerCase(java.util.Locale.ROOT).contains("обременен")) {
+                return false;
+            }
+            long chatId = Config.getAdminGroupId();
+            Integer messageId = bot.sendCdtrfReview(chatId, lot);
+            if (messageId != null) {
+                databaseManager.saveCdtrfReview(lot, chatId, messageId);
+                log.info("ЦДТРФ лот {} отправлен на ревью", lot.getNumber());
+            }
+        } catch (Exception e) {
+            log.error("Не удалось отправить лот ЦДТРФ {} на ревью", lot.getNumber(), e);
+        }
+        // При сбое отправки повторим ревью в следующем прогоне.
+        return true;
+    }
+
+    synchronized boolean handleCdtrfReviewReply(long chatId, int messageId, String text) {
+        DatabaseManager.CdtrfReview review;
+        try {
+            review = databaseManager.getCdtrfReview(chatId, messageId);
+        } catch (IllegalStateException e) {
+            log.error("Не удалось проверить ответ на ревью ЦДТРФ", e);
+            bot.sendMessageWithRetry(chatId, "Не удалось проверить ревью. Повторите ответ позже.");
+            return true;
+        }
+        if (review == null) {
+            return false;
+        }
+        String number = review.lotNumber();
+        if (!"pending".equals(review.state())) {
+            bot.sendMessageWithRetry(chatId, "Ревью лота " + number + " уже завершено.");
+            return true;
+        }
+        String description = text == null ? "" : text.strip();
+        if (description.equalsIgnoreCase("Не публиковать")) {
+            boolean saved = databaseManager.finishCdtrfReview(number, null);
+            bot.sendMessageWithRetry(chatId, saved ? "Лот " + number + " отклонён."
+                    : "Не удалось сохранить отказ. Повторите ответ позже.");
+            return true;
+        }
+        if (description.isEmpty() || description.startsWith("/")) {
+            bot.sendMessageWithRetry(chatId, "Ответьте полным текстом описания или фразой «Не публиковать».");
+            return true;
+        }
+        if (publishingHalted || !preflightCheck()
+                || "true".equals(databaseManager.getSetting(ProcurementJob.PAUSE_KEY, "false"))) {
+            bot.sendMessageWithRetry(chatId, "Публикация приостановлена. Повторите ответ после возобновления.");
+            return true;
+        }
+        Procurement lot = databaseManager.getProcurementByNumber(number);
+        if (lot == null || !databaseManager.isLotLive(lot.getLotStatus(), lot.getDeadline())) {
+            bot.sendMessageWithRetry(chatId, "Лот " + number + " больше не доступен для публикации.");
+            return true;
+        }
+        long targetChatId = Config.getParseGroupId();
+        if (databaseManager.getMessageMappings(number).stream().anyMatch(m -> m.chatId == targetChatId)) {
+            bot.sendMessageWithRetry(chatId, "Лот " + number + " уже есть в канале.");
+            return true;
+        }
+        if (databaseManager.isActiveDuplicate(lot)) {
+            bot.sendMessageWithRetry(chatId, "У лота " + number + " уже есть опубликованный активный дубль.");
+            return true;
+        }
+        lot.setTitle(description);
+        lot.setImageUrls(review.imageUrls());
+        if (!bot.sendProcurementMessage(targetChatId, lot)) {
+            bot.sendMessageWithRetry(chatId, "Лот " + number + " не отправлен. Повторите ответ на исходное сообщение ревью.");
+            return true;
+        }
+        if (!databaseManager.finishCdtrfReview(number, description)) {
+            haltPublishing("лот " + number + " отправлен, но решение по ревью не сохранено");
+            return true;
+        }
+        databaseManager.clearFiltered(number);
+        log.info("ЦДТРФ лот {} опубликован после ревью", number);
+        bot.sendMessageWithRetry(chatId, "Лот " + number + " опубликован.");
+        return true;
     }
 
     /**

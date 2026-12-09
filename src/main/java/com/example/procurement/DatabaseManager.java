@@ -95,6 +95,10 @@ public class DatabaseManager {
                     "fetchedAt TEXT)");
             // Запросы к админам на ручную установку точки: бот не смог получить координаты
             // из ЕГРН и ждёт, что админ ответит на сообщение ссылкой на Яндекс.Карты.
+            stmt.execute("CREATE TABLE IF NOT EXISTS cdtrf_reviews (" +
+                    "lotNumber TEXT PRIMARY KEY, chatId INTEGER NOT NULL, messageId INTEGER NOT NULL, " +
+                    "imageUrls TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', approvedTitle TEXT, " +
+                    "UNIQUE(chatId, messageId))");
             stmt.execute("CREATE TABLE IF NOT EXISTS pending_point_requests (" +
                     "lotNumber TEXT PRIMARY KEY, " +
                     "messageId INTEGER, " +
@@ -228,7 +232,9 @@ public class DatabaseManager {
     public void saveProcurements(List<Procurement> procurements) {
         try (Connection conn = DriverManager.getConnection(dbUrl)) {
             conn.setAutoCommit(false);
-            try (PreparedStatement selectStmt = conn.prepareStatement("SELECT isSent, lotStatus FROM procurements WHERE number = ?");
+            try (PreparedStatement selectStmt = conn.prepareStatement("SELECT isSent, lotStatus, " +
+                    "(SELECT approvedTitle FROM cdtrf_reviews WHERE lotNumber = procurements.number) AS approvedTitle " +
+                    "FROM procurements WHERE number = ?");
                  PreparedStatement stmt = conn.prepareStatement(
                          "INSERT OR REPLACE INTO procurements (number, title, link, lotType, address, price, monthlyPrice, deposit, contractTerm, deadline, cadastralNumber, area, source, lotStatus, isSent, contractTypeName, pricePeriod, biddTypeName, depositRecipientName, lat, lon, subjectRfCode, categoryCode, categoryName, pointSource) " +
                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -236,15 +242,17 @@ public class DatabaseManager {
                 for (Procurement p : procurements) {
                     int isSent = 0;
                     String existingLotStatus = null;
+                    String approvedTitle = null;
                     selectStmt.setString(1, p.getNumber());
                     try (ResultSet rs = selectStmt.executeQuery()) {
                         if (rs.next()) {
                             isSent = rs.getInt("isSent");
                             existingLotStatus = rs.getString("lotStatus");
+                            approvedTitle = rs.getString("approvedTitle");
                         }
                     }
                     stmt.setString(1, p.getNumber());
-                    stmt.setString(2, p.getTitle());
+                    stmt.setString(2, approvedTitle != null ? approvedTitle : p.getTitle());
                     stmt.setString(3, p.getLink());
                     stmt.setString(4, p.getLotType());
                     stmt.setString(5, p.getAddress());
@@ -463,6 +471,85 @@ public class DatabaseManager {
         }
     }
 
+    record CdtrfReview(String lotNumber, String state, List<String> imageUrls) {}
+
+    boolean hasCdtrfReview(String lotNumber) {
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement stmt = conn.prepareStatement("SELECT 1 FROM cdtrf_reviews WHERE lotNumber = ?")) {
+            stmt.setString(1, lotNumber);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Не удалось проверить ревью ЦДТРФ", e);
+        }
+    }
+
+    CdtrfReview getCdtrfReview(long chatId, int messageId) {
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement stmt = conn.prepareStatement(
+                     "SELECT lotNumber, state, imageUrls FROM cdtrf_reviews WHERE chatId = ? AND messageId = ?")) {
+            stmt.setLong(1, chatId);
+            stmt.setInt(2, messageId);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next() ? new CdtrfReview(rs.getString("lotNumber"), rs.getString("state"),
+                        rs.getString("imageUrls").lines().toList()) : null;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Не удалось прочитать ревью ЦДТРФ", e);
+        }
+    }
+
+    void saveCdtrfReview(Procurement lot, long chatId, int messageId) {
+        try (Connection conn = DriverManager.getConnection(dbUrl);
+             PreparedStatement stmt = conn.prepareStatement(
+                     "INSERT INTO cdtrf_reviews (lotNumber, chatId, messageId, imageUrls) VALUES (?, ?, ?, ?)")) {
+            stmt.setString(1, lot.getNumber());
+            stmt.setLong(2, chatId);
+            stmt.setInt(3, messageId);
+            stmt.setString(4, lot.getImageUrls() == null ? "" : String.join("\n", lot.getImageUrls()));
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Не удалось сохранить ревью ЦДТРФ", e);
+        }
+    }
+
+    // Отказ оставляет isSent=0. При публикации решение и отредактированный заголовок сохраняются вместе.
+    boolean finishCdtrfReview(String lotNumber, String approvedTitle) {
+        try (Connection conn = DriverManager.getConnection(dbUrl)) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement review = conn.prepareStatement(
+                    "UPDATE cdtrf_reviews SET state = ?, approvedTitle = ?, imageUrls = '' " +
+                            "WHERE lotNumber = ? AND state = 'pending'");
+                 PreparedStatement lot = conn.prepareStatement(
+                         "UPDATE procurements SET title = ?, isSent = 1 WHERE number = ? AND isSent = 0")) {
+                review.setString(1, approvedTitle == null ? "rejected" : "published");
+                review.setString(2, approvedTitle);
+                review.setString(3, lotNumber);
+                if (review.executeUpdate() != 1) {
+                    conn.rollback();
+                    return false;
+                }
+                if (approvedTitle != null) {
+                    lot.setString(1, approvedTitle);
+                    lot.setString(2, lotNumber);
+                    if (lot.executeUpdate() != 1) {
+                        conn.rollback();
+                        return false;
+                    }
+                }
+                conn.commit();
+                return true;
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            log.error("Не удалось завершить ревью ЦДТРФ лота {}", lotNumber, e);
+            return false;
+        }
+    }
+
     /**
      * Помечает лот как отправленный.
      *
@@ -674,7 +761,7 @@ public class DatabaseManager {
     }
 
     /** Лот «живой»: статус ACTIVE/NULL и дедлайн приёма заявок не прошёл. */
-    private boolean isLotLive(String lotStatus, String deadline) {
+    boolean isLotLive(String lotStatus, String deadline) {
         if (lotStatus != null && !lotStatus.isEmpty() && !"ACTIVE".equalsIgnoreCase(lotStatus)) {
             return false; // терминальный статус — раунд торгов завершён
         }

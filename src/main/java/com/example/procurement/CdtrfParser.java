@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.extern.slf4j.Slf4j;
+import org.jsoup.Jsoup;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -195,9 +196,10 @@ public class CdtrfParser {
         try {
             JsonNode d = getJson(DETAIL_URL + tradeId);
             JsonNode lot = d.path("lot");
-            String lotInfo = stripHtml(lot.path("lotInfo").asText(""));
+            String description = formatDescription(lot.path("lotInfo").asText(""));
             String name = lot.path("name").asText(listItem.path("name").asText(""));
-            String title = !lotInfo.isEmpty() ? lotInfo : name;
+            String title = !description.isEmpty() ? description : name;
+            String lotInfo = description.replaceAll("\\s+", " ");
 
             Double price = parseRuNumber(nodeText(lot, "priceBegin"));
 
@@ -370,11 +372,15 @@ public class CdtrfParser {
         return raw;
     }
 
-    private static String stripHtml(String s) {
-        if (s == null) {
-            return "";
-        }
-        return s.replaceAll("<[^>]+>", " ").replace("&nbsp;", " ").replaceAll("\\s+", " ").trim();
+    private static String formatDescription(String html) {
+        String withLineBreaks = html.replaceAll("(?i)<br\\b[^>]*>", "\n")
+                .replaceAll("(?i)</(?:p|div|li|h[1-6]|tr)\\s*>[ \\t\\r\\n]*", "\n");
+        return Jsoup.parseBodyFragment(withLineBreaks).body().wholeText()
+                .replace('\u00a0', ' ')
+                .replaceAll("\\R", "\n")
+                .replaceAll("(?m)^[ \\t]+|[ \\t]+$", "")
+                .replaceAll("\n{3,}", "\n\n")
+                .strip();
     }
 
     private static String firstGroup(Pattern p, String s) {

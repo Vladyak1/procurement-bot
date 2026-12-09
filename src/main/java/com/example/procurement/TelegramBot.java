@@ -5,6 +5,7 @@ import org.telegram.telegrambots.bots.DefaultBotOptions;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.commands.DeleteMyCommands;
+import org.telegram.telegrambots.meta.api.methods.send.SendDocument;
 import org.telegram.telegrambots.meta.api.methods.send.SendMediaGroup;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.send.SendPhoto;
@@ -258,6 +259,15 @@ public class TelegramBot extends TelegramLongPollingBot {
                 }
             }
 
+            // Ревью связано с конкретным reply, без режима ожидания для админа.
+            if (chatId == Config.getAdminGroupId() && userIdStr != null && adminIds.contains(userIdStr)
+                    && update.getMessage().getReplyToMessage() != null
+                    && AppContext.getProcessingService() != null
+                    && AppContext.getProcessingService().handleCdtrfReviewReply(
+                            chatId, update.getMessage().getReplyToMessage().getMessageId(), update.getMessage().getText())) {
+                return;
+            }
+
             // Если mainText всё равно null — игнорируем сообщение
             if (mainText == null) {
                 log.info("[DEBUG] Message ignored: mainText is null");
@@ -468,6 +478,9 @@ public class TelegramBot extends TelegramLongPollingBot {
         StringBuilder header = new StringBuilder();
         header.append("<b>").append(lotType).append("</b>\n\n");
         String originalTitle = procurement.getTitle() != null ? procurement.getTitle() : "";
+        if (isCdtrf) {
+            originalTitle = htmlEscape(originalTitle);
+        }
         StringBuilder details = new StringBuilder();
 
         // Определяем тип договора для правильного отображения цен
@@ -802,6 +815,27 @@ public class TelegramBot extends TelegramLongPollingBot {
             sendMessageWithRetry(chatId, "⛔ Лот не найден");
             log.info("[BOT] Лот не найден для ссылки: userId={}", userId);
         }
+    }
+
+    Integer sendCdtrfReview(long chatId, Procurement lot) throws TelegramApiException {
+        String header = "ЦДТРФ: описание на ревью, лот " + lot.getNumber() + "\n" + lot.getLink() + "\n\n";
+        String instructions = "Ответьте через «Ответить» на это сообщение полным описанием для публикации. "
+                + "Ответ «Не публиковать» отклонит лот.";
+        String description = lot.getTitle();
+        String full = header + description + "\n\n" + instructions;
+        if (full.length() <= TELEGRAM_TEXT_MAX) {
+            SendMessage message = new SendMessage();
+            message.setChatId(chatId);
+            message.setText(full);
+            return executeWithRetry(message);
+        }
+        // Сохраняем полное описание в файле и даём админу одно сообщение для ответа.
+        SendDocument document = new SendDocument();
+        document.setChatId(chatId);
+        document.setCaption(header + instructions + "\nПолное исходное описание в файле.");
+        document.setDocument(new InputFile(new java.io.ByteArrayInputStream(
+                description.getBytes(java.nio.charset.StandardCharsets.UTF_8)), "lot-" + lot.getNumber() + ".txt"));
+        return execute(document).getMessageId();
     }
 
     public void sendMessageWithRetry(long chatId, String text) {
@@ -1168,12 +1202,22 @@ public class TelegramBot extends TelegramLongPollingBot {
         String trimmedTitle = title;
         if (title.length() > allowedForTitle) {
             // Стараться резать по границе слова
-            int cut = allowedForTitle;
+            int cut = allowedForTitle - 1;
             int lastSpace = title.lastIndexOf(' ', Math.max(0, cut - 1));
             if (lastSpace > 0 && lastSpace >= cut - 40) {
                 cut = lastSpace;
             }
-            trimmedTitle = title.substring(0, Math.max(0, cut));
+            int lastAmpersand = title.lastIndexOf('&', cut - 1);
+            int entityEnd = title.indexOf(';', cut);
+            if (lastAmpersand > title.lastIndexOf(';', cut - 1) && entityEnd >= cut
+                    && entityEnd - lastAmpersand <= 5
+                    && title.substring(lastAmpersand, entityEnd + 1).matches("&(?:amp|lt|gt);")) {
+                cut = lastAmpersand;
+            }
+            if (cut > 0 && Character.isHighSurrogate(title.charAt(cut - 1))) {
+                cut--;
+            }
+            trimmedTitle = title.substring(0, cut);
             if (!trimmedTitle.endsWith("…")) {
                 trimmedTitle = trimmedTitle.replaceAll("[\\s\n]+$", "");
                 trimmedTitle = trimmedTitle + "…";
@@ -2231,6 +2275,9 @@ public class TelegramBot extends TelegramLongPollingBot {
         header.append(statusText); // Добавляем статус в начало
         header.append("<b>").append(lotType).append("</b>\n\n");
         String originalTitle = procurement.getTitle() != null ? procurement.getTitle() : "";
+        if (isCdtrf) {
+            originalTitle = htmlEscape(originalTitle);
+        }
         StringBuilder details = new StringBuilder();
 
         boolean isSberAst = procurement.getSource() != null && procurement.getSource().contains("Сбербанк-АСТ");
