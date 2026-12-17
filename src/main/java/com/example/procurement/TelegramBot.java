@@ -190,6 +190,21 @@ public class TelegramBot extends TelegramLongPollingBot {
                 }
                 return;
             }
+            if ("review_publish".equals(callbackData) || "review_reject".equals(callbackData)) {
+                if (chatId == Config.getAdminGroupId() && userId != null
+                        && Arrays.asList(Config.getAdminIds().split(",")).contains(String.valueOf(userId))) {
+                    var answer = new org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery();
+                    answer.setCallbackQueryId(update.getCallbackQuery().getId());
+                    try {
+                        execute(answer);
+                    } catch (TelegramApiException e) {
+                        log.debug("Не удалось подтвердить нажатие кнопки ревью", e);
+                    }
+                    AppContext.getProcessingService().handleReviewButton(chatId,
+                            update.getCallbackQuery().getMessage().getMessageId(), "review_publish".equals(callbackData));
+                }
+                return;
+            }
             if (callbackData.startsWith("nm_ok|") || callbackData.startsWith("nm_no|")) {
                 int cbMessageId = update.getCallbackQuery().getMessage().getMessageId();
                 handleNoMatchDecision(callbackData, chatId, cbMessageId, userId);
@@ -385,6 +400,28 @@ public class TelegramBot extends TelegramLongPollingBot {
                 return;
             }
             if (chatId == Config.getAdminGroupId()) {
+                String[] reviewCommand = mainText.strip().split("\\s+", 2);
+                String command = reviewCommand[0].toLowerCase(java.util.Locale.ROOT).replaceFirst("@sevnto_bot$", "");
+                if (adminIds.contains(userIdStr) && (command.equals("/review_rule") || command.equals("/review_off"))) {
+                    DatabaseManager db = AppContext.getDatabaseManager();
+                    String phrase = reviewCommand.length == 2 ? reviewCommand[1].strip() : "";
+                    if (command.equals("/review_rule") && phrase.isBlank()) {
+                        String current = db.getSetting(ProcurementProcessingService.REVIEW_PHRASE, "");
+                        sendMessageWithRetry(chatId, current.isEmpty() ? "Правило выключено. Чтобы включить: /review_rule фраза"
+                                : "Текущая фраза для ревью: " + current);
+                        return;
+                    }
+                    if (phrase.length() > 200) {
+                        sendMessageWithRetry(chatId, "Укажите фразу длиной до 200 символов.");
+                        return;
+                    }
+                    boolean enabled = command.equals("/review_rule");
+                    boolean saved = db.setSetting(ProcurementProcessingService.REVIEW_PHRASE, enabled ? phrase : "");
+                    sendMessageWithRetry(chatId, !saved ? "Не удалось сохранить правило ревью."
+                            : enabled ? "Ревью включено для фразы «" + phrase + "»."
+                            : "Правило ревью выключено для новых лотов.");
+                    return;
+                }
                 // Ответ на запрос точки: админ присылает ссылку на Яндекс.Карты reply-сообщением
                 if (handlePointReply(chatId, update.getMessage(), mainText, userIdStr, adminIds)) {
                     return;
@@ -817,21 +854,43 @@ public class TelegramBot extends TelegramLongPollingBot {
         }
     }
 
-    Integer sendCdtrfReview(long chatId, Procurement lot) throws TelegramApiException {
-        String header = "ЦДТРФ: описание на ревью, лот " + lot.getNumber() + "\n" + lot.getLink() + "\n\n";
-        String instructions = "Ответьте через «Ответить» на это сообщение полным описанием для публикации. "
-                + "Ответ «Не публиковать» отклонит лот.";
-        String description = lot.getTitle();
+    Integer sendLotReview(long chatId, Procurement lot, boolean encumbrance, boolean matchesRule) throws TelegramApiException {
+        String header = (matchesRule ? "Лот на ревью по правилу " : "ЦДТРФ: описание на ревью, лот ")
+                + lot.getNumber() + "\n" + lot.getLink() + "\n\n";
+        String instructions = encumbrance
+                ? "Ответьте через «Ответить» на это сообщение полным описанием для публикации. "
+                        + "Ответ «Не публиковать» отклонит лот."
+                : "Выберите, публиковать ли лот в общем канале.";
+        InlineKeyboardMarkup keyboard = null;
+        if (matchesRule) {
+            var publish = new InlineKeyboardButton();
+            publish.setText("Публиковать");
+            publish.setCallbackData("review_publish");
+            var reject = new InlineKeyboardButton();
+            reject.setText("Не публиковать");
+            reject.setCallbackData("review_reject");
+            keyboard = new InlineKeyboardMarkup();
+            keyboard.setKeyboard(List.of(List.of(publish, reject)));
+        }
+        String description = java.util.Objects.toString(lot.getTitle(), "");
+        if (matchesRule && lot.getAddress() != null) {
+            description = "Адрес: " + lot.getAddress() + "\n\n" + description;
+        }
+        if (matchesRule && lot.getLotDescription() != null && !lot.getLotDescription().equals(lot.getTitle())) {
+            description += "\n\n" + lot.getLotDescription();
+        }
         String full = header + description + "\n\n" + instructions;
         if (full.length() <= TELEGRAM_TEXT_MAX) {
             SendMessage message = new SendMessage();
             message.setChatId(chatId);
             message.setText(full);
+            message.setReplyMarkup(keyboard);
             return executeWithRetry(message);
         }
         // Сохраняем полное описание в файле и даём админу одно сообщение для ответа.
         SendDocument document = new SendDocument();
         document.setChatId(chatId);
+        document.setReplyMarkup(keyboard);
         document.setCaption(header + instructions + "\nПолное исходное описание в файле.");
         document.setDocument(new InputFile(new java.io.ByteArrayInputStream(
                 description.getBytes(java.nio.charset.StandardCharsets.UTF_8)), "lot-" + lot.getNumber() + ".txt"));
@@ -989,6 +1048,16 @@ public class TelegramBot extends TelegramLongPollingBot {
         p.setPointSource(Procurement.POINT_SOURCE_MANUAL);
         db.updateCoordinates(lotNumber, point[0], point[1], Procurement.POINT_SOURCE_MANUAL);
         log.info("Админ задал точку для лота {}: {},{}", lotNumber, point[0], point[1]);
+
+        if (AppContext.getProcessingService().holdForReview(p, false)) {
+            if (db.hasCdtrfReview(lotNumber)) {
+                db.deletePendingPointRequest(lotNumber);
+                sendMessageWithRetry(chatId, "Точка сохранена. Проверьте решение по ревью лота.");
+            } else {
+                sendMessageWithRetry(chatId, "Точка сохранена. Не удалось отправить лот на ревью, повторите ответ позже.");
+            }
+            return true;
+        }
 
         boolean sent = sendProcurementMessage(Config.getParseGroupId(), p);
         if (sent && db.markAsSent(lotNumber)) {
@@ -2443,7 +2512,9 @@ public class TelegramBot extends TelegramLongPollingBot {
                 sendMessageWithRetry(chatId, "✅ Лот " + number + " одобрен и опубликован.");
                 log.info("No-match лот {} одобрен и опубликован админом {}", number, userId);
             } else {
-                sendMessageWithRetry(chatId, "⚠️ Лот " + number + " не опубликован (не из Севастополя, без фото или ошибка). См. логи.");
+                sendMessageWithRetry(chatId, AppContext.getDatabaseManager().hasCdtrfReview(number)
+                        ? "У лота " + number + " есть отдельное ревью. Решение принимается в его сообщении."
+                        : "⚠️ Лот " + number + " не опубликован. См. логи.");
             }
         } catch (Exception e) {
             log.error("Ошибка публикации одобренного лота {}: {}", number, e.getMessage(), e);

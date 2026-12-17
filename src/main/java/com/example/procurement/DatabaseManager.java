@@ -500,14 +500,15 @@ public class DatabaseManager {
         }
     }
 
-    void saveCdtrfReview(Procurement lot, long chatId, int messageId) {
+    void saveCdtrfReview(Procurement lot, long chatId, int messageId, String state) {
         try (Connection conn = DriverManager.getConnection(dbUrl);
              PreparedStatement stmt = conn.prepareStatement(
-                     "INSERT INTO cdtrf_reviews (lotNumber, chatId, messageId, imageUrls) VALUES (?, ?, ?, ?)")) {
+                     "INSERT INTO cdtrf_reviews (lotNumber, chatId, messageId, imageUrls, state) VALUES (?, ?, ?, ?, ?)")) {
             stmt.setString(1, lot.getNumber());
             stmt.setLong(2, chatId);
             stmt.setInt(3, messageId);
             stmt.setString(4, lot.getImageUrls() == null ? "" : String.join("\n", lot.getImageUrls()));
+            stmt.setString(5, state);
             stmt.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Не удалось сохранить ревью ЦДТРФ", e);
@@ -520,7 +521,7 @@ public class DatabaseManager {
             conn.setAutoCommit(false);
             try (PreparedStatement review = conn.prepareStatement(
                     "UPDATE cdtrf_reviews SET state = ?, approvedTitle = ?, imageUrls = '' " +
-                            "WHERE lotNumber = ? AND state = 'pending'");
+                            "WHERE lotNumber = ? AND state IN ('pending', 'pending_rule', 'pending_both')");
                  PreparedStatement lot = conn.prepareStatement(
                          "UPDATE procurements SET title = ?, isSent = 1 WHERE number = ? AND isSent = 0")) {
                 review.setString(1, approvedTitle == null ? "rejected" : "published");
